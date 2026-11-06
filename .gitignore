@@ -1,0 +1,13 @@
+node_modules/
+.next/
+dist/
+coverage/
+.env
+.env.*
+!.env.example
+npm-debug.log*
+*.log
+
+docs
+.github/agents
+.github/copilot-instructions.md
