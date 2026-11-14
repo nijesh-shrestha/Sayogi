@@ -69,3 +69,13 @@ export async function revokeSession(
 
   response.clearCookie(SESSION_COOKIE, { httpOnly: true, path: '/' });
 }
+
+export async function revokeAllSessions(
+  prisma: PrismaClient,
+  userId: string,
+): Promise<void> {
+  await prisma.userSession.updateMany({
+    where: { userId, revokedAt: null },
+    data: { revokedAt: new Date() },
+  });
+}

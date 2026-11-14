@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
 import { prisma } from '../../lib/prisma.js';
+import { sendApiError } from '../../lib/http.js';
 import { getSessionUser } from './session.js';
 
 export type AppRole =
@@ -30,7 +31,7 @@ export async function requireAuth(
 ): Promise<void> {
   const user = await getSessionUser(prisma, request);
   if (!user || user.status !== 'ACTIVE') {
-    response.status(401).json({ error: 'Authentication required' });
+    sendApiError(response, 401, 'UNAUTHORIZED', 'Authentication required');
     return;
   }
 
@@ -49,7 +50,12 @@ export function requireRole(...allowedRoles: AppRole[]) {
   return (request: Request, response: Response, next: NextFunction): void => {
     const roles = request.authUser?.roles;
     if (!roles || !allowedRoles.some((role) => roles.has(role))) {
-      response.status(403).json({ error: 'Insufficient permissions' });
+      sendApiError(
+        response,
+        403,
+        'FORBIDDEN',
+        'Insufficient permissions',
+      );
       return;
     }
     next();
@@ -67,7 +73,7 @@ export async function requireBusinessPermission(
       : undefined;
   const userId = request.authUser?.id;
   if (!businessId || !userId) {
-    response.status(403).json({ error: 'Business access denied' });
+    sendApiError(response, 403, 'FORBIDDEN', 'Business access denied');
     return;
   }
 
@@ -76,7 +82,7 @@ export async function requireBusinessPermission(
     select: { role: true },
   });
   if (!membership) {
-    response.status(403).json({ error: 'Business access denied' });
+    sendApiError(response, 403, 'FORBIDDEN', 'Business access denied');
     return;
   }
 
