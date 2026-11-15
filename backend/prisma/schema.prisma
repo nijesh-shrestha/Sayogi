@@ -2,6 +2,12 @@ generator client {
   provider = "prisma-client-js"
 }
 
+enum VerificationDocumentStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
 model CancellationPolicy {
   id                    String   @id @default(uuid()) @db.Uuid
   key                   String   @unique @db.VarChar(60)
@@ -30,6 +36,16 @@ enum UserStatus {
 enum OtpPurpose {
   SIGN_IN
   PHONE_VERIFICATION
+}
+
+enum AuthTokenType {
+  EMAIL_VERIFICATION
+  PASSWORD_RESET
+}
+
+enum SocialProvider {
+  GOOGLE
+  FACEBOOK
 }
 
 enum ProviderType {
@@ -84,6 +100,21 @@ enum PricingType {
 enum BookingMethod {
   INSTANT
   QUOTATION
+}
+
+enum BookingRequestStatus {
+  OPEN
+  QUOTATION_ACCEPTED
+  CANCELLED
+  EXPIRED
+}
+
+enum QuotationStatus {
+  SUBMITTED
+  ACCEPTED
+  REJECTED
+  WITHDRAWN
+  EXPIRED
 }
 
 enum BookingStatus {
@@ -152,6 +183,12 @@ enum NotificationStatus {
   READ
 }
 
+enum ReviewStatus {
+  PUBLISHED
+  REJECTED
+  HIDDEN
+}
+
 model User {
   id              String     @id @default(uuid()) @db.Uuid
   email           String?    @unique @db.VarChar(320)
@@ -170,12 +207,15 @@ model User {
   grantedRoles          UserRole[]           @relation("RoleGrantedBy")
   sessions              UserSession[]
   otpChallenges         OtpChallenge[]
+  authTokens            AuthToken[]
+  socialAccounts        SocialAccount[]
   providerProfile       ProviderProfile?
   memberships           BusinessMembership[] @relation("BusinessMember")
   invitedMemberships    BusinessMembership[] @relation("MembershipInviter")
   createdAddresses      Address[]            @relation("AddressCreatedBy")
   customerAddresses     CustomerAddress[]
   bookings              Booking[]            @relation("CustomerBookings")
+  bookingRequests       BookingRequest[]
   assignments           BookingAssignment[]  @relation("AssignedBy")
   technicianAssignments BookingAssignment[]  @relation("TechnicianAssignments")
   notifications         Notification[]
@@ -183,6 +223,9 @@ model User {
   outboxEvents          OutboxEvent[]        @relation("OutboxActor")
   payments              Payment[]            @relation("PaymentPayer")
   updatedPolicies       CancellationPolicy[]
+  reviews               Review[]             @relation("CustomerReviews")
+  reviewResponses       ReviewResponse[]     @relation("ReviewResponders")
+  reviewReports         ReviewReport[]       @relation("ReviewReporters")
 
   @@index([status])
   @@map("users")
@@ -244,6 +287,36 @@ model OtpChallenge {
   @@index([phone, purpose, createdAt])
   @@index([expiresAt])
   @@map("otp_challenges")
+}
+
+model AuthToken {
+  id         String        @id @default(uuid()) @db.Uuid
+  userId     String        @map("user_id") @db.Uuid
+  type       AuthTokenType
+  tokenHash  String        @unique @map("token_hash")
+  expiresAt  DateTime      @map("expires_at") @db.Timestamptz(6)
+  consumedAt DateTime?     @map("consumed_at") @db.Timestamptz(6)
+  createdAt  DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  user       User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, type, expiresAt])
+  @@map("auth_tokens")
+}
+
+model SocialAccount {
+  id             String         @id @default(uuid()) @db.Uuid
+  userId         String         @map("user_id") @db.Uuid
+  provider       SocialProvider
+  providerUserId String         @map("provider_user_id") @db.VarChar(255)
+  email          String?        @db.VarChar(320)
+  createdAt      DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime       @updatedAt @map("updated_at") @db.Timestamptz(6)
+  user           User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerUserId])
+  @@unique([userId, provider])
+  @@index([email])
+  @@map("social_accounts")
 }
 
 model ProviderProfile {
@@ -331,9 +404,32 @@ model ProviderAccount {
   assignments            BookingAssignment[]
   payments               Payment[]
   dispatchOffers         BookingDispatchOffer[]
+  verificationDocuments ProviderVerificationDocument[]
+  quotations             Quotation[] @relation("QuotationProvider")
+  reviews                Review[]
+  reviewResponses        ReviewResponse[]
 
   @@index([providerType, listingStatus, verificationStatus])
   @@map("provider_accounts")
+}
+
+model ProviderVerificationDocument {
+  id               String                     @id @default(uuid()) @db.Uuid
+  providerAccountId String                    @map("provider_account_id") @db.Uuid
+  documentType     String                     @map("document_type") @db.VarChar(80)
+  fileName         String                     @map("file_name") @db.VarChar(255)
+  contentType      String                     @map("content_type") @db.VarChar(100)
+  fileSizeBytes    Int                       @map("file_size_bytes")
+  storageKey       String                     @unique @map("storage_key")
+  status           VerificationDocumentStatus @default(PENDING)
+  rejectionReason  String?                    @map("rejection_reason")
+  uploadedAt       DateTime?                  @map("uploaded_at") @db.Timestamptz(6)
+  createdAt        DateTime                   @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime                   @updatedAt @map("updated_at") @db.Timestamptz(6)
+  providerAccount  ProviderAccount             @relation(fields: [providerAccountId], references: [id], onDelete: Cascade)
+
+  @@index([providerAccountId, status])
+  @@map("provider_verification_documents")
 }
 
 model Address {
@@ -356,6 +452,7 @@ model Address {
   business      Business[]
   customerLinks CustomerAddress[]
   bookings      Booking[]
+  bookingRequests BookingRequest[]
 
   @@index([municipality, district])
   @@map("addresses")
@@ -404,6 +501,7 @@ model ServiceCategory {
   children    ServiceCategory[] @relation("CategoryTree")
   services    Service[]
   bookings    Booking[]
+  bookingRequests BookingRequest[]
 
   @@index([parentId, isActive])
   @@map("service_categories")
@@ -428,6 +526,8 @@ model Service {
   bookings                 Booking[]
   availabilityRules        ProviderAvailabilityRule[]
   dispatchOffers           BookingDispatchOffer[]
+  bookingRequests          BookingRequest[]
+  quotations               Quotation[]
 
   @@unique([providerAccountId, slug])
   @@index([categoryId, isActive])
@@ -477,6 +577,8 @@ model Booking {
   scheduledEndAt    DateTime?              @map("scheduled_end_at") @db.Timestamptz(6)
   expiresAt         DateTime?              @map("expires_at") @db.Timestamptz(6)
   customerNotes     String?                @map("customer_notes")
+  bookingRequestId  String?              @map("booking_request_id") @db.Uuid
+  quotationId       String?              @unique @map("quotation_id") @db.Uuid
   agreedAmount      Decimal?               @map("agreed_amount") @db.Decimal(12, 2)
   currency          String                 @default("NPR") @db.Char(3)
   confirmedAt       DateTime?              @map("confirmed_at") @db.Timestamptz(6)
@@ -485,6 +587,8 @@ model Booking {
   createdAt         DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt         DateTime               @updatedAt @map("updated_at") @db.Timestamptz(6)
   customer          User                   @relation("CustomerBookings", fields: [customerId], references: [id], onDelete: Restrict)
+  bookingRequest    BookingRequest?       @relation(fields: [bookingRequestId], references: [id], onDelete: Restrict)
+  quotation         Quotation?            @relation(fields: [quotationId], references: [id], onDelete: Restrict)
   providerAccount   ProviderAccount?       @relation(fields: [providerAccountId], references: [id], onDelete: Restrict)
   service           Service?               @relation(fields: [serviceId], references: [id], onDelete: Restrict)
   serviceCategory   ServiceCategory?       @relation(fields: [serviceCategoryId], references: [id], onDelete: Restrict)
@@ -494,12 +598,128 @@ model Booking {
   payment           Payment?
   notifications     Notification[]
   dispatchOffers    BookingDispatchOffer[]
+  review            Review?
 
   @@unique([customerId, idempotencyKey])
   @@index([customerId, createdAt])
   @@index([providerAccountId, status, scheduledStartAt])
   @@index([status, scheduledStartAt])
+  @@index([bookingRequestId])
   @@map("bookings")
+}
+
+model Review {
+  id                String             @id @default(uuid()) @db.Uuid
+  bookingId         String             @unique @map("booking_id") @db.Uuid
+  customerId        String             @map("customer_id") @db.Uuid
+  providerAccountId String             @map("provider_account_id") @db.Uuid
+  rating            Int
+  comment           String?
+  status            ReviewStatus       @default(PUBLISHED)
+  createdAt         DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime           @updatedAt @map("updated_at") @db.Timestamptz(6)
+  booking           Booking            @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+  customer          User               @relation("CustomerReviews", fields: [customerId], references: [id], onDelete: Restrict)
+  providerAccount   ProviderAccount    @relation(fields: [providerAccountId], references: [id], onDelete: Restrict)
+  response          ReviewResponse?
+  reports           ReviewReport[]
+
+  @@index([providerAccountId, createdAt])
+  @@index([status, providerAccountId])
+  @@map("reviews")
+}
+
+model ReviewResponse {
+  id                String          @id @default(uuid()) @db.Uuid
+  reviewId          String          @unique @map("review_id") @db.Uuid
+  providerAccountId String          @map("provider_account_id") @db.Uuid
+  respondedBy       String          @map("responded_by") @db.Uuid
+  response          String
+  createdAt         DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime        @updatedAt @map("updated_at") @db.Timestamptz(6)
+  review            Review          @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  providerAccount   ProviderAccount @relation(fields: [providerAccountId], references: [id], onDelete: Restrict)
+  responder         User            @relation("ReviewResponders", fields: [respondedBy], references: [id], onDelete: Restrict)
+
+  @@map("review_responses")
+}
+
+model ReviewReport {
+  id         String   @id @default(uuid()) @db.Uuid
+  reviewId   String   @map("review_id") @db.Uuid
+  reporterId String   @map("reporter_id") @db.Uuid
+  reason     String
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  review     Review   @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  reporter   User     @relation("ReviewReporters", fields: [reporterId], references: [id], onDelete: Restrict)
+
+  @@unique([reviewId, reporterId])
+  @@index([reviewId, createdAt])
+  @@map("review_reports")
+}
+
+model BookingRequest {
+  id                 String              @id @default(uuid()) @db.Uuid
+  customerId         String              @map("customer_id") @db.Uuid
+  serviceId          String?             @map("service_id") @db.Uuid
+  categoryId         String?             @map("category_id") @db.Uuid
+  addressId          String              @map("address_id") @db.Uuid
+  description        String
+  preferredAt        DateTime?           @map("preferred_at") @db.Timestamptz(6)
+  attachmentIds      Json                @default("[]") @map("attachment_ids")
+  status             BookingRequestStatus @default(OPEN)
+  createdAt          DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime            @updatedAt @map("updated_at") @db.Timestamptz(6)
+  customer           User                @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  service            Service?            @relation(fields: [serviceId], references: [id], onDelete: Restrict)
+  category           ServiceCategory?    @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  address            Address             @relation(fields: [addressId], references: [id], onDelete: Restrict)
+  quotations         Quotation[]
+  bookings           Booking[]
+
+  @@index([customerId, createdAt])
+  @@index([status, createdAt])
+  @@map("booking_requests")
+}
+
+model Quotation {
+  id                 String          @id @default(uuid()) @db.Uuid
+  bookingRequestId   String          @map("booking_request_id") @db.Uuid
+  providerAccountId  String          @map("provider_account_id") @db.Uuid
+  serviceId          String          @map("service_id") @db.Uuid
+  subtotal           Decimal         @db.Decimal(12, 2)
+  taxAmount          Decimal         @map("tax_amount") @db.Decimal(12, 2)
+  totalAmount        Decimal         @map("total_amount") @db.Decimal(12, 2)
+  currency           String          @db.Char(3)
+  scopeDescription   String
+  validUntil         DateTime        @map("valid_until") @db.Timestamptz(6)
+  scheduledStartAt   DateTime        @map("scheduled_start_at") @db.Timestamptz(6)
+  scheduledEndAt     DateTime?       @map("scheduled_end_at") @db.Timestamptz(6)
+  status             QuotationStatus @default(SUBMITTED)
+  createdAt          DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime        @updatedAt @map("updated_at") @db.Timestamptz(6)
+  bookingRequest     BookingRequest  @relation(fields: [bookingRequestId], references: [id], onDelete: Cascade)
+  providerAccount    ProviderAccount @relation("QuotationProvider", fields: [providerAccountId], references: [id], onDelete: Restrict)
+  service            Service         @relation(fields: [serviceId], references: [id], onDelete: Restrict)
+  items              QuotationItem[]
+  booking            Booking?
+
+  @@index([bookingRequestId, status])
+  @@index([providerAccountId, status])
+  @@map("quotations")
+}
+
+model QuotationItem {
+  id          String   @id @default(uuid()) @db.Uuid
+  quotationId String   @map("quotation_id") @db.Uuid
+  description String
+  quantity    Decimal  @db.Decimal(12, 3)
+  unitPrice   Decimal  @map("unit_price") @db.Decimal(12, 2)
+  lineTotal   Decimal  @map("line_total") @db.Decimal(12, 2)
+  quotation   Quotation @relation(fields: [quotationId], references: [id], onDelete: Cascade)
+
+  @@index([quotationId])
+  @@map("quotation_items")
 }
 
 model BookingDispatchOffer {
@@ -539,6 +759,7 @@ model BookingAssignment {
   providerAccountId String           @map("provider_account_id") @db.Uuid
   technicianUserId  String?          @map("technician_user_id") @db.Uuid
   status            AssignmentStatus @default(ASSIGNED)
+  notes             String?
   assignedBy        String?          @map("assigned_by") @db.Uuid
   assignedAt        DateTime         @default(now()) @map("assigned_at") @db.Timestamptz(6)
   completedAt       DateTime?        @map("completed_at") @db.Timestamptz(6)
@@ -612,7 +833,7 @@ model Refund {
 
 model Notification {
   id        String              @id @default(uuid()) @db.Uuid
-  sourceEventId String?         @unique @map("source_event_id") @db.Uuid
+  sourceEventId String?         @map("source_event_id") @db.Uuid
   userId    String              @map("user_id") @db.Uuid
   bookingId String?             @map("booking_id") @db.Uuid
   channel   NotificationChannel
@@ -632,6 +853,7 @@ model Notification {
 
   @@index([userId, createdAt])
   @@index([status, createdAt])
+  @@unique([sourceEventId, userId])
   @@map("notifications")
 }
 
@@ -664,7 +886,7 @@ model OutboxEvent {
   lastError     String?   @map("last_error")
   actorUserId   String?   @map("actor_user_id") @db.Uuid
   actor         User?     @relation("OutboxActor", fields: [actorUserId], references: [id], onDelete: SetNull)
-  notification  Notification?
+  notifications Notification[]
 
   @@index([publishedAt, occurredAt])
   @@map("outbox_events")
