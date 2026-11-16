@@ -1,0 +1,94 @@
+services:
+  postgres:
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_DB: kaamsathi
+      POSTGRES_USER: kaamsathi
+      POSTGRES_PASSWORD: kaamsathi
+    ports:
+      - '55432:5432'
+    volumes:
+      - staging-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U kaamsathi -d kaamsathi']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - '56379:6379'
+    volumes:
+      - staging-redis-data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    environment:
+      NODE_ENV: staging
+      BACKEND_PORT: 4000
+      FRONTEND_ORIGIN: http://localhost:53000
+      DATABASE_URL: postgresql://kaamsathi:kaamsathi@postgres:5432/kaamsathi?schema=public
+      REDIS_URL: redis://redis:6379
+      SESSION_SECRET: staging-only-secret-change-this-before-use-123456
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-staging-not-configured}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-staging-not-configured}
+    ports:
+      - '54000:4000'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command:
+      - sh
+      - -c
+      - >-
+        npx prisma migrate deploy --schema backend/prisma/schema.prisma &&
+        npm run db:seed --workspace backend &&
+        node backend/dist/server.js
+    healthcheck:
+      test:
+        ['CMD', 'wget', '--spider', '-q', 'http://localhost:4000/api/v1/ready']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    environment:
+      NODE_ENV: staging
+      DATABASE_URL: postgresql://kaamsathi:kaamsathi@postgres:5432/kaamsathi?schema=public
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      backend:
+        condition: service_healthy
+    command: ['node', 'backend/dist/worker.js']
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:54000/api/v1
+    environment:
+      NODE_ENV: production
+      FRONTEND_PORT: 3000
+    ports:
+      - '53000:3000'
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  staging-postgres-data:
+  staging-redis-data:
