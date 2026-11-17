@@ -81,6 +81,7 @@ async function assertAddressOwnership(userId: string, addressId: string) {
 }
 
 async function assertAvailability(
+  database: typeof prisma | Prisma.TransactionClient,
   providerAccountId: string,
   serviceId: string,
   start: Date,
@@ -88,7 +89,7 @@ async function assertAvailability(
   excludeBookingId?: string,
 ) {
   const dayOfWeek = start.getUTCDay();
-  const rule = await prisma.providerAvailabilityRule.findFirst({
+  const rule = await database.providerAvailabilityRule.findFirst({
     where: {
       providerAccountId,
       isActive: true,
@@ -102,7 +103,7 @@ async function assertAvailability(
     throw new AuthError('Provider is not available at the requested time', 409);
   }
 
-  const exception = await prisma.providerAvailabilityException.findFirst({
+  const exception = await database.providerAvailabilityException.findFirst({
     where: {
       providerAccountId,
       startsAt: { lt: end },
@@ -113,7 +114,7 @@ async function assertAvailability(
     throw new AuthError('Provider is unavailable at the requested time', 409);
   }
 
-  const overlap = await prisma.booking.findFirst({
+  const overlap = await database.booking.findFirst({
     where: {
       providerAccountId,
       ...(excludeBookingId ? { id: { not: excludeBookingId } } : {}),
@@ -159,10 +160,15 @@ function bookingInclude() {
 }
 
 router.post('/', requireAuth, async (request, response, next) => {
+  let idempotencyKey: string | undefined;
+  let customerId = '';
   try {
     const input = createBookingSchema.parse(request.body);
-    const customerId = request.authUser!.id;
-    const idempotencyKey = request.get('Idempotency-Key');
+    customerId = request.authUser!.id;
+    const rawIdempotencyKey = request.get('Idempotency-Key');
+    if (rawIdempotencyKey !== undefined) {
+      idempotencyKey = z.string().trim().min(1).max(200).parse(rawIdempotencyKey);
+    }
     await assertAddressOwnership(customerId, input.addressId);
 
     if (idempotencyKey) {
@@ -228,17 +234,17 @@ router.post('/', requireAuth, async (request, response, next) => {
       }
     }
 
-    if (providerAccountId && serviceId) {
-      await assertAvailability(
-        providerAccountId,
-        serviceId,
-        input.scheduledStartAt,
-        end,
-      );
-    }
-
     const booking = await prisma.$transaction(
       async (transaction) => {
+        if (providerAccountId && serviceId) {
+          await assertAvailability(
+            transaction,
+            providerAccountId,
+            serviceId,
+            input.scheduledStartAt,
+            end,
+          );
+        }
         const created = await transaction.booking.create({
           data: {
             bookingNumber: bookingNumber(),
@@ -307,6 +313,20 @@ router.post('/', requireAuth, async (request, response, next) => {
     });
     response.status(201).json({ data: result });
   } catch (error) {
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === 'P2002' &&
+      idempotencyKey
+    ) {
+      const existing = await prisma.booking.findUnique({
+        where: { customerId_idempotencyKey: { customerId, idempotencyKey } },
+        include: bookingInclude(),
+      });
+      if (existing) {
+        response.status(200).json({ data: existing });
+        return;
+      }
+    }
     next(error);
   }
 });
@@ -394,8 +414,8 @@ router.post(
       if (!offer) throw new AuthError('Booking offer not found', 404);
       assertBookingStatus(offer.booking, ['PENDING']);
       if (!offer.booking.expiresAt || offer.booking.expiresAt <= new Date()) {
-        await prisma.booking.update({
-          where: { id: bookingId },
+        await prisma.booking.updateMany({
+          where: { id: bookingId, status: 'PENDING' },
           data: { status: 'EXPIRED' },
         });
         throw new AuthError('Booking offer has expired', 409);
@@ -404,16 +424,16 @@ router.post(
       const end = offer.booking.scheduledEndAt;
       if (!start || !end)
         throw new AuthError('Booking schedule is incomplete', 409);
-      await assertAvailability(
-        offer.providerAccountId,
-        offer.serviceId,
-        start,
-        end,
-        bookingId,
-      );
-
       await prisma.$transaction(
         async (transaction) => {
+          await assertAvailability(
+            transaction,
+            offer.providerAccountId,
+            offer.serviceId,
+            start,
+            end,
+            bookingId,
+          );
           const updated = await transaction.booking.updateMany({
             where: {
               id: bookingId,
@@ -511,29 +531,105 @@ router.post(
         },
       });
       if (!offer) throw new AuthError('Booking offer not found', 404);
-      await prisma.bookingDispatchOffer.update({
-        where: { id: offer.id },
-        data: { status: 'REJECTED', respondedAt: new Date() },
+      await prisma.$transaction(
+        async (transaction) => {
+          const rejected = await transaction.bookingDispatchOffer.updateMany({
+            where: { id: offer.id, status: 'OFFERED' },
+            data: { status: 'REJECTED', respondedAt: new Date() },
+          });
+          if (rejected.count !== 1) {
+            throw new AuthError('Booking offer was already answered', 409);
+          }
+          const remaining = await transaction.bookingDispatchOffer.count({
+            where: { bookingId, status: 'OFFERED' },
+          });
+          if (remaining === 0) {
+            const expired = await transaction.booking.updateMany({
+              where: { id: bookingId, status: 'PENDING' },
+              data: { status: 'EXPIRED' },
+            });
+            if (expired.count === 1) {
+              await transaction.bookingStatusHistory.create({
+                data: {
+                  bookingId,
+                  from: 'PENDING',
+                  to: 'EXPIRED',
+                  reason: 'All provider offers rejected',
+                  changedBy: userId,
+                },
+              });
+            }
+          }
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      );
+      response.status(204).send();
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+router.post(
+  '/:bookingId/status',
+  requireAuth,
+  async (request, response, next) => {
+    try {
+      const bookingId = uuid.parse(request.params.bookingId);
+      const input = z
+        .object({
+          status: z.enum(['IN_PROGRESS', 'COMPLETION_REQUESTED']),
+        })
+        .parse(request.body);
+      const booking = await prisma.booking.findUnique({
+        where: { id: bookingId },
+        include: bookingInclude(),
       });
-      const remaining = await prisma.bookingDispatchOffer.count({
-        where: { bookingId, status: 'OFFERED' },
+      if (!booking) throw new AuthError('Booking not found', 404);
+      if (!booking.providerAccountId) {
+        throw new AuthError('Booking has no assigned provider', 409);
+      }
+      await providerCanAct(booking.providerAccountId, request.authUser!.id);
+      const providerAccount = await prisma.providerAccount.findUnique({
+        where: { id: booking.providerAccountId },
+        select: { providerType: true },
       });
-      if (remaining === 0) {
-        await prisma.booking.update({
-          where: { id: bookingId, status: 'PENDING' },
-          data: { status: 'EXPIRED' },
+      if (providerAccount?.providerType === 'BUSINESS') {
+        throw new AuthError(
+          'Business provider jobs must use technician assignments',
+          409,
+        );
+      }
+      const allowedTransitions: Record<string, string[]> = {
+        CONFIRMED: ['IN_PROGRESS'],
+        IN_PROGRESS: ['COMPLETION_REQUESTED'],
+      };
+      if (!allowedTransitions[booking.status]?.includes(input.status)) {
+        throw new AuthError('Booking cannot move to that status', 409);
+      }
+
+      const updated = await prisma.$transaction(async (transaction) => {
+        const result = await transaction.booking.updateMany({
+          where: { id: bookingId, status: booking.status },
+          data: { status: input.status as BookingStatus },
         });
-        await prisma.bookingStatusHistory.create({
+        if (result.count !== 1) {
+          throw new AuthError('Booking changed before the status update', 409);
+        }
+        await transaction.bookingStatusHistory.create({
           data: {
             bookingId,
-            from: 'PENDING',
-            to: 'EXPIRED',
-            reason: 'All provider offers rejected',
-            changedBy: userId,
+            from: booking.status,
+            to: input.status as BookingStatus,
+            changedBy: request.authUser!.id,
           },
         });
-      }
-      response.status(204).send();
+        return transaction.booking.findUniqueOrThrow({
+          where: { id: bookingId },
+          include: bookingInclude(),
+        });
+      });
+      response.json({ data: updated });
     } catch (error) {
       next(error);
     }
@@ -552,22 +648,71 @@ router.post(
       if (!booking || booking.customerId !== request.authUser!.id) {
         throw new AuthError('Booking not found', 404);
       }
-      assertBookingStatus(booking, ['PENDING', 'CONFIRMED']);
-      await prisma.$transaction([
-        prisma.booking.update({
-          where: { id: bookingId },
+      assertBookingStatus(booking, ['PENDING', 'CONFIRMED', 'TECHNICIAN_ASSIGNED']);
+      if (
+        booking.status === 'TECHNICIAN_ASSIGNED' &&
+        booking.providerAccountId &&
+        booking.customerId !== request.authUser!.id
+      ) {
+        throw new AuthError('Booking cancellation is not authorized', 403);
+      }
+      await prisma.$transaction(async (transaction) => {
+        const result = await transaction.booking.updateMany({
+          where: { id: bookingId, status: booking.status },
           data: { status: 'CANCELLED', cancelledAt: new Date() },
-        }),
-        prisma.bookingStatusHistory.create({
+        });
+        if (result.count !== 1) {
+          throw new AuthError('Booking changed before cancellation', 409);
+        }
+        await transaction.bookingStatusHistory.create({
           data: {
             bookingId,
             from: booking.status,
             to: 'CANCELLED',
             changedBy: request.authUser!.id,
           },
-        }),
-      ]);
+        });
+      });
       response.status(204).send();
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+router.post(
+  '/:bookingId/confirm-completion',
+  requireAuth,
+  async (request, response, next) => {
+    try {
+      const bookingId = uuid.parse(request.params.bookingId);
+      const booking = await prisma.booking.findFirst({
+        where: { id: bookingId, customerId: request.authUser!.id },
+      });
+      if (!booking) throw new AuthError('Booking not found', 404);
+      if (booking.status !== 'COMPLETION_REQUESTED') {
+        throw new AuthError('Booking is not awaiting completion confirmation', 409);
+      }
+      const updated = await prisma.$transaction(async (transaction) => {
+        const result = await transaction.booking.updateMany({
+          where: { id: bookingId, status: 'COMPLETION_REQUESTED' },
+          data: { status: 'COMPLETED', completedAt: new Date() },
+        });
+        if (result.count !== 1) throw new AuthError('Booking was already completed', 409);
+        await transaction.bookingStatusHistory.create({
+          data: {
+            bookingId,
+            from: 'COMPLETION_REQUESTED',
+            to: 'COMPLETED',
+            changedBy: request.authUser!.id,
+          },
+        });
+        return transaction.booking.findUniqueOrThrow({
+          where: { id: bookingId },
+          include: bookingInclude(),
+        });
+      });
+      response.json({ data: updated });
     } catch (error) {
       next(error);
     }
@@ -580,16 +725,45 @@ router.get(
   async (request, response, next) => {
     try {
       const bookingId = uuid.parse(request.params.bookingId);
-      const booking = await prisma.booking.findFirst({
-        where: { id: bookingId, customerId: request.authUser!.id },
-        select: { id: true },
+      const booking = await prisma.booking.findUnique({
+        where: { id: bookingId },
+        select: {
+          id: true,
+          customerId: true,
+          providerAccountId: true,
+        },
       });
       if (!booking) throw new AuthError('Booking not found', 404);
+      const isProvider = booking.providerAccountId
+        ? await providerCanAct(booking.providerAccountId, request.authUser!.id)
+            .then(() => true)
+            .catch(() => false)
+        : false;
+      if (booking.customerId !== request.authUser!.id && !isProvider) {
+        throw new AuthError('Booking access denied', 403);
+      }
       const history = await prisma.bookingStatusHistory.findMany({
         where: { bookingId },
         orderBy: { createdAt: 'asc' },
       });
-      response.json({ data: history });
+      const assignments = await prisma.bookingAssignment.findMany({
+        where: { bookingId },
+        select: {
+          id: true,
+          status: true,
+          notes: true,
+          assignedAt: true,
+          completedAt: true,
+          technicianUserId: true,
+        },
+        orderBy: { assignedAt: 'asc' },
+      });
+      response.json({
+        data: [
+          ...history.map((event) => ({ type: 'STATUS', at: event.createdAt, event })),
+          ...assignments.map((event) => ({ type: 'ASSIGNMENT', at: event.assignedAt, event })),
+        ].sort((a, b) => a.at.getTime() - b.at.getTime()),
+      });
     } catch (error) {
       next(error);
     }

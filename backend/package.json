@@ -13,12 +13,13 @@
     "db:migrate": "prisma migrate dev",
     "db:seed": "tsx prisma/seed.ts",
     "test": "node --import tsx --test tests/security.test.ts",
-    "test:integration": "node --import tsx --test tests/integration.test.ts",
+    "test:integration": "node --import tsx --test tests/integration.test.ts tests/integration/*.test.ts",
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@prisma/client": "^6.2.1",
+    "argon2": "^0.45.2",
     "bullmq": "^6.5.1",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.5",

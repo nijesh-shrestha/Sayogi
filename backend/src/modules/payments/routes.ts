@@ -46,11 +46,16 @@ router.post(
   '/bookings/:bookingId/payments',
   requireAuth,
   async (request, response, next) => {
+    let customerId = '';
+    let idempotencyKey: string | undefined;
     try {
       const bookingId = uuid.parse(request.params.bookingId);
       const input = paymentRequestSchema.parse(request.body);
-      const customerId = request.authUser!.id;
-      const idempotencyKey = request.get('Idempotency-Key');
+      customerId = request.authUser!.id;
+      const rawIdempotencyKey = request.get('Idempotency-Key');
+      if (rawIdempotencyKey !== undefined) {
+        idempotencyKey = z.string().trim().min(1).max(180).parse(rawIdempotencyKey);
+      }
       const booking = await prisma.booking.findFirst({
         where: { id: bookingId, customerId },
       });
@@ -60,6 +65,29 @@ router.post(
       }
       if (!booking.providerAccountId || !booking.agreedAmount) {
         throw new AuthError('Booking has no payable amount', 409);
+      }
+      if (idempotencyKey) {
+        const existingTransaction =
+          await prisma.paymentTransaction.findUnique({
+            where: { idempotencyKey },
+            include: { payment: true },
+          });
+        if (existingTransaction) {
+          if (existingTransaction.payment.bookingId !== bookingId) {
+            throw new AuthError(
+              'Idempotency key has already been used for another booking',
+              409,
+            );
+          }
+          const existingPayment = await prisma.payment.findUnique({
+            where: { id: existingTransaction.paymentId },
+            include: paymentInclude(),
+          });
+          if (existingPayment) {
+            response.status(200).json({ data: existingPayment });
+            return;
+          }
+        }
       }
       const existing = await prisma.payment.findUnique({
         where: { bookingId },
@@ -127,6 +155,24 @@ router.post(
         },
       });
     } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002' &&
+        customerId
+      ) {
+        const bookingId = uuid.parse(request.params.bookingId);
+        const existing = await prisma.payment.findFirst({
+          where: {
+            bookingId,
+            payerUserId: customerId,
+          },
+          include: paymentInclude(),
+        });
+        if (existing) {
+          response.status(200).json({ data: existing });
+          return;
+        }
+      }
       next(error);
     }
   },
@@ -171,6 +217,24 @@ router.post('/webhooks/stripe', async (request, response, next) => {
           : event.status === 'AUTHORIZED'
             ? PaymentStatus.AUTHORIZED
             : PaymentStatus.FAILED;
+      if (
+        payment.status === PaymentStatus.CAPTURED &&
+        status !== PaymentStatus.CAPTURED
+      ) {
+        await transaction.paymentTransaction.create({
+          data: {
+            paymentId: payment.id,
+            type: 'WEBHOOK',
+            provider: 'stripe',
+            providerEventId: event.eventId,
+            providerReference: event.providerReference,
+            status,
+            amount: payment.amount,
+            providerPayload: { ...event, ignored: true },
+          },
+        });
+        return;
+      }
       await transaction.paymentTransaction.create({
         data: {
           paymentId: payment.id,
@@ -220,6 +284,13 @@ router.post('/webhooks/stripe', async (request, response, next) => {
     });
     response.status(204).send();
   } catch (error) {
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === 'P2002'
+    ) {
+      response.status(204).send();
+      return;
+    }
     next(error);
   }
 });
@@ -251,10 +322,16 @@ router.post(
           409,
         );
       }
-      await prisma.payment.update({
-        where: { id: payment.id },
+      const updated = await prisma.payment.updateMany({
+        where: {
+          id: payment.id,
+          status: { in: [PaymentStatus.PENDING, PaymentStatus.REQUIRES_ACTION] },
+        },
         data: { status: PaymentStatus.CANCELLED },
       });
+      if (updated.count !== 1) {
+        throw new AuthError('Payment changed before cancellation', 409);
+      }
       response.status(204).send();
     } catch (error) {
       next(error);
@@ -291,26 +368,49 @@ router.post(
         paymentId: payment.id,
         amount: amount.amount.toFixed(2),
       });
-      const refund = await prisma.refund.create({
-        data: {
-          paymentId: payment.id,
-          amount: amount.amount,
-          reason: amount.reason,
-          status: 'SUCCEEDED',
-          providerReference: providerRefund.providerReference,
-          requestedBy: request.authUser!.id,
-          processedAt: new Date(),
+      const refund = await prisma.$transaction(
+        async (transaction) => {
+          const current = await transaction.payment.findUnique({
+            where: { id: payment.id },
+            include: { refunds: true },
+          });
+          if (
+            !current ||
+            !['CAPTURED', 'PARTIALLY_REFUNDED'].includes(current.status)
+          ) {
+            throw new AuthError('Payment is no longer refundable', 409);
+          }
+          const currentRefunded = current.refunds
+            .filter((item) => item.status === 'SUCCEEDED')
+            .reduce((sum, item) => sum + Number(item.amount), 0);
+          const currentRemaining = Number(current.amount) - currentRefunded;
+          if (amount.amount > currentRemaining) {
+            throw new AuthError('Refund exceeds the remaining captured amount', 400);
+          }
+          const created = await transaction.refund.create({
+            data: {
+              paymentId: payment.id,
+              amount: amount.amount,
+              reason: amount.reason,
+              status: 'SUCCEEDED',
+              providerReference: providerRefund.providerReference,
+              requestedBy: request.authUser!.id,
+              processedAt: new Date(),
+            },
+          });
+          await transaction.payment.update({
+            where: { id: payment.id },
+            data: {
+              status:
+                amount.amount === currentRemaining
+                  ? PaymentStatus.REFUNDED
+                  : PaymentStatus.PARTIALLY_REFUNDED,
+            },
+          });
+          return created;
         },
-      });
-      await prisma.payment.update({
-        where: { id: payment.id },
-        data: {
-          status:
-            amount.amount === remaining
-              ? PaymentStatus.REFUNDED
-              : PaymentStatus.PARTIALLY_REFUNDED,
-        },
-      });
+        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      );
       response.status(201).json({ data: refund });
     } catch (error) {
       next(error);

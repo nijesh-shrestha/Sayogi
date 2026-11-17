@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { ListingStatus, VerificationStatus } from '@prisma/client';
+import { ListingStatus, Prisma, VerificationStatus } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '../../lib/prisma.js';
 import { requireAuth, requireRole } from '../auth/authorization.js';
@@ -55,47 +55,279 @@ router.get('/providers', async (request, response, next) => {
   }
 });
 
-router.patch('/providers/:providerId', async (request, response, next) => {
+router.get('/providers/pending', async (_request, response, next) => {
   try {
-    const providerId = uuid.parse(request.params.providerId);
-    const input = z
-      .object({
-        verificationStatus: z.nativeEnum(VerificationStatus).optional(),
-        listingStatus: z.nativeEnum(ListingStatus).optional(),
-      })
-      .refine((value) => value.verificationStatus || value.listingStatus, {
-        message: 'At least one provider status is required',
-      })
-      .parse(request.body);
-    const before = await prisma.providerAccount.findUnique({
-      where: { id: providerId },
-    });
-    if (!before) throw new AuthError('Provider account not found', 404);
-    const provider = await prisma.providerAccount.update({
-      where: { id: providerId },
-      data: input,
-    });
-    await prisma.auditLog.create({
-      data: {
-        actorUserId: request.authUser!.id,
-        action: 'ADMIN_PROVIDER_STATUS_UPDATED',
-        entityType: 'PROVIDER_ACCOUNT',
-        entityId: providerId,
-        beforeData: {
-          verificationStatus: before.verificationStatus,
-          listingStatus: before.listingStatus,
-        },
-        afterData: {
-          verificationStatus: provider.verificationStatus,
-          listingStatus: provider.listingStatus,
+    const providers = await prisma.providerAccount.findMany({
+      where: {
+        verificationStatus: {
+          in: [VerificationStatus.NOT_SUBMITTED, VerificationStatus.PENDING],
         },
       },
+      include: {
+        individualProfile: true,
+        business: true,
+        verificationDocuments: {
+          orderBy: { createdAt: 'asc' },
+          select: {
+            id: true,
+            documentType: true,
+            fileName: true,
+            contentType: true,
+            fileSizeBytes: true,
+            status: true,
+            rejectionReason: true,
+            uploadedAt: true,
+            createdAt: true,
+          },
+        },
+      },
+      orderBy: { createdAt: 'asc' },
     });
-    response.json({ data: provider });
+    response.json({
+      data: providers.map((provider) => ({
+        id: provider.id,
+        providerType: provider.providerType,
+        verificationStatus: provider.verificationStatus,
+        listingStatus: provider.listingStatus,
+        name:
+          provider.individualProfile?.displayName ?? provider.business?.name,
+        documents: provider.verificationDocuments,
+      })),
+    });
   } catch (error) {
     next(error);
   }
 });
+
+router.post(
+  '/provider-documents/:documentId/approve',
+  async (request, response, next) => {
+    try {
+      const documentId = uuid.parse(request.params.documentId);
+      const document = await prisma.providerVerificationDocument.findUnique({
+        where: { id: documentId },
+      });
+      if (!document) {
+        throw new AuthError('Provider verification document not found', 404);
+      }
+      if (document.status !== 'PENDING' || !document.uploadedAt) {
+        throw new AuthError('Only pending documents can be approved', 409);
+      }
+      const updated = await prisma.$transaction(async (transaction) => {
+        const approved = await transaction.providerVerificationDocument.update({
+          where: { id: documentId },
+          data: { status: 'APPROVED', rejectionReason: null },
+        });
+        await transaction.auditLog.create({
+          data: {
+            actorUserId: request.authUser!.id,
+            action: 'ADMIN_PROVIDER_DOCUMENT_APPROVED',
+            entityType: 'PROVIDER_VERIFICATION_DOCUMENT',
+            entityId: documentId,
+            beforeData: { status: document.status },
+            afterData: { status: approved.status },
+          },
+        });
+        return approved;
+      });
+      response.json({ data: updated });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+router.post(
+  '/provider-documents/:documentId/reject',
+  async (request, response, next) => {
+    try {
+      const documentId = uuid.parse(request.params.documentId);
+      const input = z.object({
+        reason: z.string().trim().min(1).max(500),
+      }).parse(request.body);
+      const document = await prisma.providerVerificationDocument.findUnique({
+        where: { id: documentId },
+      });
+      if (!document) {
+        throw new AuthError('Provider verification document not found', 404);
+      }
+      if (document.status !== 'PENDING') {
+        throw new AuthError('Only pending documents can be rejected', 409);
+      }
+      const updated = await prisma.$transaction(async (transaction) => {
+        const rejected = await transaction.providerVerificationDocument.update({
+          where: { id: documentId },
+          data: { status: 'REJECTED', rejectionReason: input.reason },
+        });
+        await transaction.providerAccount.update({
+          where: { id: document.providerAccountId },
+          data: {
+            verificationStatus: VerificationStatus.REJECTED,
+            listingStatus: ListingStatus.DRAFT,
+          },
+        });
+        await transaction.auditLog.create({
+          data: {
+            actorUserId: request.authUser!.id,
+            action: 'ADMIN_PROVIDER_DOCUMENT_REJECTED',
+            entityType: 'PROVIDER_VERIFICATION_DOCUMENT',
+            entityId: documentId,
+            beforeData: { status: document.status },
+            afterData: { status: rejected.status, rejectionReason: input.reason },
+          },
+        });
+        return rejected;
+      });
+      response.json({ data: updated });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+router.post(
+  '/providers/:providerId/approve',
+  async (request, response, next) => {
+    try {
+      const providerId = uuid.parse(request.params.providerId);
+      const provider = await prisma.providerAccount.findUnique({
+        where: { id: providerId },
+        include: { verificationDocuments: true },
+      });
+      if (!provider) throw new AuthError('Provider account not found', 404);
+      if (
+        provider.verificationDocuments.length === 0 ||
+        provider.verificationDocuments.some((document) => document.status !== 'APPROVED')
+      ) {
+        throw new AuthError(
+          'All submitted verification documents must be approved first',
+          409,
+        );
+      }
+      const updated = await prisma.$transaction(async (transaction) => {
+        const approved = await transaction.providerAccount.update({
+          where: { id: providerId },
+          data: {
+            verificationStatus: VerificationStatus.APPROVED,
+            listingStatus: ListingStatus.ACTIVE,
+          },
+        });
+        await transaction.auditLog.create({
+          data: {
+            actorUserId: request.authUser!.id,
+            action: 'ADMIN_PROVIDER_APPROVED',
+            entityType: 'PROVIDER_ACCOUNT',
+            entityId: providerId,
+            beforeData: {
+              verificationStatus: provider.verificationStatus,
+              listingStatus: provider.listingStatus,
+            },
+            afterData: {
+              verificationStatus: approved.verificationStatus,
+              listingStatus: approved.listingStatus,
+            },
+          },
+        });
+        return approved;
+      });
+      response.json({ data: updated });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+router.post(
+  '/providers/:providerId/reject',
+  async (request, response, next) => {
+    try {
+      const providerId = uuid.parse(request.params.providerId);
+      const input = z.object({
+        reason: z.string().trim().min(1).max(500),
+      }).parse(request.body);
+      const provider = await prisma.providerAccount.findUnique({
+        where: { id: providerId },
+      });
+      if (!provider) throw new AuthError('Provider account not found', 404);
+      const updated = await prisma.$transaction(async (transaction) => {
+        const rejected = await transaction.providerAccount.update({
+          where: { id: providerId },
+          data: {
+            verificationStatus: VerificationStatus.REJECTED,
+            listingStatus: ListingStatus.DRAFT,
+          },
+        });
+        await transaction.auditLog.create({
+          data: {
+            actorUserId: request.authUser!.id,
+            action: 'ADMIN_PROVIDER_REJECTED',
+            entityType: 'PROVIDER_ACCOUNT',
+            entityId: providerId,
+            beforeData: {
+              verificationStatus: provider.verificationStatus,
+              listingStatus: provider.listingStatus,
+            },
+            afterData: {
+              verificationStatus: rejected.verificationStatus,
+              listingStatus: rejected.listingStatus,
+              reason: input.reason,
+            },
+          },
+        });
+        return rejected;
+      });
+      response.json({ data: updated });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+router.post(
+  '/providers/:providerId/suspend',
+  async (request, response, next) => {
+    try {
+      const providerId = uuid.parse(request.params.providerId);
+      const input = z.object({
+        reason: z.string().trim().min(1).max(500),
+      }).parse(request.body);
+      const provider = await prisma.providerAccount.findUnique({
+        where: { id: providerId },
+      });
+      if (!provider) throw new AuthError('Provider account not found', 404);
+      const updated = await prisma.$transaction(async (transaction) => {
+        const suspended = await transaction.providerAccount.update({
+          where: { id: providerId },
+          data: {
+            verificationStatus: VerificationStatus.SUSPENDED,
+            listingStatus: ListingStatus.INACTIVE,
+          },
+        });
+        await transaction.auditLog.create({
+          data: {
+            actorUserId: request.authUser!.id,
+            action: 'ADMIN_PROVIDER_SUSPENDED',
+            entityType: 'PROVIDER_ACCOUNT',
+            entityId: providerId,
+            beforeData: {
+              verificationStatus: provider.verificationStatus,
+              listingStatus: provider.listingStatus,
+            },
+            afterData: {
+              verificationStatus: suspended.verificationStatus,
+              listingStatus: suspended.listingStatus,
+              reason: input.reason,
+            },
+          },
+        });
+        return suspended;
+      });
+      response.json({ data: updated });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
 
 router.post('/categories', async (request, response, next) => {
   try {
@@ -216,12 +448,6 @@ router.post('/payments/:paymentId/refunds', async (request, response, next) => {
     ) {
       throw new AuthError('Captured payment not found', 404);
     }
-    const refunded = payment.refunds
-      .filter((refund) => refund.status === 'SUCCEEDED')
-      .reduce((sum, refund) => sum + Number(refund.amount), 0);
-    if (input.amount > Number(payment.amount) - refunded) {
-      throw new AuthError('Refund exceeds the remaining captured amount', 400);
-    }
     const gateway = getPaymentGateway(
       payment.method === 'STRIPE' ? 'stripe' : 'development',
     );
@@ -229,29 +455,49 @@ router.post('/payments/:paymentId/refunds', async (request, response, next) => {
       paymentId: payment.id,
       amount: input.amount.toFixed(2),
     });
-    const refund = await prisma.$transaction(async (transaction) => {
-      const created = await transaction.refund.create({
-        data: {
-          paymentId,
-          amount: input.amount,
-          reason: input.reason,
-          status: 'SUCCEEDED',
-          providerReference: providerRefund.providerReference,
-          requestedBy: request.authUser!.id,
-          processedAt: new Date(),
-        },
-      });
-      await transaction.payment.update({
-        where: { id: paymentId },
-        data: {
-          status:
-            input.amount === Number(payment.amount) - refunded
-              ? 'REFUNDED'
-              : 'PARTIALLY_REFUNDED',
-        },
-      });
-      return created;
-    });
+    const refund = await prisma.$transaction(
+      async (transaction) => {
+        const current = await transaction.payment.findUnique({
+          where: { id: paymentId },
+          include: { refunds: true },
+        });
+        if (
+          !current ||
+          !['CAPTURED', 'PARTIALLY_REFUNDED'].includes(current.status)
+        ) {
+          throw new AuthError('Captured payment not found', 404);
+        }
+        const refunded = current.refunds
+          .filter((item) => item.status === 'SUCCEEDED')
+          .reduce((sum, item) => sum + Number(item.amount), 0);
+        const remaining = Number(current.amount) - refunded;
+        if (input.amount > remaining) {
+          throw new AuthError('Refund exceeds the remaining captured amount', 400);
+        }
+        const created = await transaction.refund.create({
+          data: {
+            paymentId,
+            amount: input.amount,
+            reason: input.reason,
+            status: 'SUCCEEDED',
+            providerReference: providerRefund.providerReference,
+            requestedBy: request.authUser!.id,
+            processedAt: new Date(),
+          },
+        });
+        await transaction.payment.update({
+          where: { id: paymentId },
+          data: {
+            status:
+              input.amount === remaining
+                ? 'REFUNDED'
+                : 'PARTIALLY_REFUNDED',
+          },
+        });
+        return created;
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+    );
     await prisma.auditLog.create({
       data: {
         actorUserId: request.authUser!.id,
